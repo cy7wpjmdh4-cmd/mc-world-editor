@@ -16,24 +16,16 @@ sys.path.insert(0, os.path.dirname(BASE))
 import chunk_parse as cp
 import sst_write as sw
 import sst_rewrite2 as R
+import worldview as WV
 
 # ---------- subchunk 索引 ----------
 def sub_index(dbdir):
-    """chunk(x,z) -> {sub_y: (seq, value)}，同 sub_y 取最新 seq"""
+    """chunk(x,z) -> {sub_y: (seq, value)}，经 WorldView（含 WAL、删除标记生效）"""
+    view = WV.WorldView(dbdir, key_filter=WV.is_subchunk_key)
     idx = defaultdict(dict)
-    for fn in sorted(os.listdir(dbdir)):
-        if not fn.endswith('.ldb'):
-            continue
-        for k, v in cp.sst_kv(os.path.join(dbdir, fn)):
-            uk = k[:-8] if len(k) >= 8 else k
-            if len(uk) != 10 or uk[8] != 0x2f:
-                continue
-            c = (struct.unpack('<i', uk[0:4])[0], struct.unpack('<i', uk[4:8])[0])
-            sy = struct.unpack('<b', uk[9:10])[0]
-            seq = int.from_bytes(k[-8:-1], 'little')
-            old = idx[c].get(sy)
-            if old is None or seq > old[0]:
-                idx[c][sy] = (seq, v)
+    for (cx, cz), sy_map in view.subchunks(dim=0).items():
+        for sy, v in sy_map.items():
+            idx[(cx, cz)][sy] = (view.seq_of(WV.subchunk_key(cx, cz, sy)), v)
     return idx
 
 def grid_of(v):
@@ -212,17 +204,10 @@ def scan_bes(idx_be, box):
     return hits
 
 def be_index(dbdir):
-    """[(key, (cx,cz), [(s,e,dict)])]，key 为该 chunk 最新那条 0x31"""
-    best = {}
-    for fn in sorted(os.listdir(dbdir)):
-        if not fn.endswith('.ldb'):
-            continue
-        for k, v in cp.sst_kv(os.path.join(dbdir, fn)):
-            uk = k[:-8] if len(k) >= 8 else k
-            if len(uk) != 9 or uk[8] != 0x31:
-                continue
-            c = (struct.unpack('<i', uk[0:4])[0], struct.unpack('<i', uk[4:8])[0])
-            seq = int.from_bytes(k[-8:-1], 'little')
-            if c not in best or seq > best[c][0]:
-                best[c] = (seq, v)
-    return [(k, c, parse_be_list(v)) for c, (seq, v) in best.items()]
+    """[(key, (cx,cz), [(s,e,dict)])]，key 为该 chunk 最新那条 0x31（经 WorldView）"""
+    def keep(uk):
+        p = WV.parse_chunk_key(uk)
+        return p is not None and p[2] == 0 and p[3] == WV.TAG_BLOCK_ENTITY
+    view = WV.WorldView(dbdir, key_filter=keep)
+    return [(uk, (WV.parse_chunk_key(uk)[0], WV.parse_chunk_key(uk)[1]), parse_be_list(v))
+            for uk, v in view.items()]

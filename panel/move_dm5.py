@@ -1,8 +1,17 @@
 # -*- coding: utf-8 -*-
-"""主世界区域 -> dm5 搬运（生成新库，不覆盖；结构方块与方块实体一并搬）
+"""主世界区域 -> 其他维度 搬运（结构方块与方块实体一并搬）
 
 偏移取 16 的整数倍，所以子区块可以整块搬（只换 key）。
-用法: python move_dm5.py <明文库目录> [--apply]
+
+和旧版的区别（见 FIXES.md 问题 2、问题 8）：
+  * 依赖的 man_fix.py 不在仓库里，旧版根本跑不起来；现在不再需要它
+  * 读源数据经 WorldView：每个键只取最新版本、含 WAL（旧版把同一键的所有历史版本都搬过去，
+    新 seq 按文件号顺序分配，最终生效的可能是旧版本；WAL 里的新建造则完全漏掉）
+  * 写入改为一个 WAL batch（旧版新建 .ldb 并追加 MANIFEST，违背 README 的安全原则）
+  * 范围、偏移、目标维度改为命令行参数（旧版写死在文件顶部）
+  * 单一方块子区块也按范围裁剪；位宽不会出现非法的 7
+
+用法: python move_dm5.py <现库目录> --box X0,Y0,Z0,X1,Y1,Z1 --offset DX,DY,DZ [--dim 5] [--apply]
 """
 import sys, os, struct
 
@@ -11,13 +20,10 @@ sys.path.insert(0, BASE)
 sys.path.insert(0, os.path.dirname(BASE))
 import chunk_parse as cp
 import sst_write as SW
-from man_fix import read_log, parse_edit, put_varint, put_bytes, write_record
+sys.path.insert(0, os.path.dirname(BASE))
+import worldview as WV
+import wal_write as WW
 
-X0, Y0, Z0 = -31, -64, 877
-X1, Y1, Z1 = 319, 60, 1256
-DX, DY, DZ = 640, 0, 0          # 目标 = 源 + (640, 0, 0)
-DIM_TARGET = 5
-MAX_FILE_BYTES = 3 * 1024 * 1024
 
 
 def shift_xyz(raw, dx, dy, dz):
@@ -103,20 +109,26 @@ def _pal_entry(name):
             struct.pack('<H', len(nb)) + nb + b'\x00')
 
 
-def mask_sub(v, cx, cz, sy):
-    """把子区块里落在 [X0..X1, Y0..Y1, Z0..Z1] 之外的格子改成空气"""
-    ver, sy2, layers = SW.split_sub(v)
+def mask_sub(v, cx, cz, box):
+    """把子区块里落在 box=(X0,Y0,Z0,X1,Y1,Z1) 之外的格子改成空气"""
+    X0, Y0, Z0, X1, Y1, Z1 = box
+    ver, sy, layers = SW.split_sub(v)
     L = layers[0]
     if L['bits'] == 0:
-        return v                      # 单一方块，不做处理
-    ents = list(L['ents'])
+        # 旧版：单一方块子区块直接整块返回，范围外的部分也被搬走
+        ln = L['pal_raw'][1] | (L['pal_raw'][2] << 8)
+        nm = L['pal_raw'][3:3 + ln].decode('utf-8', 'replace')
+        ents = [(nm, L['pal_raw'])]
+        idx = [0] * 4096
+    else:
+        ents = list(L['ents'])
+        idx = list(L['idx'])
     names = [e[0] for e in ents]
     if 'minecraft:air' not in names:
         ents.append(('minecraft:air', _pal_entry('minecraft:air')))
         names.append('minecraft:air')
     air = names.index('minecraft:air')
-    idx = list(L['idx'])
-    need_rebuild = False
+    changed = False
     for yo in range(16):
         wy = sy * 16 + yo
         for z in range(16):
@@ -128,16 +140,18 @@ def mask_sub(v, cx, cz, sy):
                 i = (x << 8) | (z << 4) | yo
                 if idx[i] != air:
                     idx[i] = air
-                    need_rebuild = True
-    if not need_rebuild:
+                    changed = True
+    if not changed:
         return v
-    # 位宽必须能装下新的调色板大小（只增 1 个 air 条目，一般够用）
-    while (1 << L['bits']) < len(ents):
-        L['bits'] += 1
-    L['idx'] = idx
-    L['ents'] = ents
-    L['count'] = len(ents)
-    return SW.rebuild_sub(ver, sy2, layers)
+    if all(i == air for i in idx):
+        return None                       # 整块都在范围外
+    bits = max(L['bits'], 1)
+    while (1 << bits) < len(ents):
+        bits += 1
+    if bits == 7:
+        bits = 8                          # 基岩版合法位宽：1,2,3,4,5,6,8,16
+    L2 = {'bits': bits, 'pers': L['pers'], 'idx': idx, 'ents': ents, 'count': len(ents)}
+    return SW.rebuild_sub(ver, sy, [L2] + layers[1:])
 
 
 def parse_list(v):
@@ -160,117 +174,75 @@ def parse_list(v):
     return out
 
 
-def main():
-    db = sys.argv[1]
-    apply_mode = '--apply' in sys.argv
-    dx_ok = DX % 16 == 0 and DZ % 16 == 0
-    assert dx_ok, '偏移必须是 16 的倍数'
+def plan(db, box, off, dim_target):
+    """返回要写入的 [(key, value)]"""
+    X0, Y0, Z0, X1, Y1, Z1 = box
+    DX, DY, DZ = off
 
-    cur = open(os.path.join(db, 'CURRENT')).read().strip()
-    mf = os.path.join(db, cur)
-    files, next_file, last_seq = {}, 0, 0
-    for r in read_log(mf):
-        e = parse_edit(r)
-        for lv, num, fs, sm, lg in e['new']:
-            files[num] = (lv, fs, sm, lg)
-            next_file = max(next_file, num)
-        for lv, num in e['del']:
-            files.pop(num, None)
+    def in_xz(cx, cz):
+        return not (cx * 16 + 15 < X0 or cx * 16 > X1 or cz * 16 + 15 < Z0 or cz * 16 > Z1)
 
-    subs = []
-    others = []          # 同 chunk 的其他键（高度图/光照等），整块搬
+    def keep(uk):
+        p = WV.parse_chunk_key(uk)
+        return p is not None and p[2] == 0 and in_xz(p[0], p[1])
+
+    view = WV.WorldView(db, key_filter=keep)       # 每个键只有最新版本，含 WAL
+    for w in view.warnings:
+        print('注意：' + w)
+
+    def tkey(cx, cz, tail):
+        ncx, ncz = (cx * 16 + DX) >> 4, (cz * 16 + DZ) >> 4
+        return struct.pack('<iii', ncx, ncz, dim_target) + tail
+
+    ops, nsub, noth = [], 0, 0
     be_by_chunk = {}
-    for num in sorted(files):
-        path = os.path.join(db, '%06d.ldb' % num)
-        for k, v in cp.sst_kv(path):
-            uk = k[:-8]
-            last_seq = max(last_seq, int.from_bytes(k[-8:-1], 'little'))
-            if len(uk) == 9 and uk[8] != 0x31:
-                cx = struct.unpack('<i', uk[0:4])[0]
-                cz = struct.unpack('<i', uk[4:8])[0]
-                if cx * 16 + 15 < X0 or cx * 16 > X1 or cz * 16 + 15 < Z0 or cz * 16 > Z1:
+    for uk, v in view.items():
+        cx, cz, _, tag, sy = WV.parse_chunk_key(uk)
+        if tag == WV.TAG_SUBCHUNK:
+            if not (Y0 >> 4) <= sy <= (Y1 >> 4):
+                continue
+            nv = mask_sub(v, cx, cz, box)
+            if nv is not None:
+                ops.append((tkey(cx, cz, bytes([tag, sy & 0xff])), nv)); nsub += 1
+        elif tag == WV.TAG_BLOCK_ENTITY:
+            for raw, d in parse_list(v):
+                x, y, z = d.get('x'), d.get('y'), d.get('z')
+                if not all(isinstance(t, int) for t in (x, y, z)):
                     continue
-                others.append((cx, cz, uk[8], v))
-            if len(uk) == 10 and uk[8] == 0x2f:
-                cx = struct.unpack('<i', uk[0:4])[0]
-                cz = struct.unpack('<i', uk[4:8])[0]
-                sy = uk[9] if uk[9] < 128 else uk[9] - 256
-                if cx * 16 + 15 < X0 or cx * 16 > X1 or cz * 16 + 15 < Z0 or cz * 16 > Z1:
+                if not (X0 <= x <= X1 and Y0 <= y <= Y1 and Z0 <= z <= Z1):
                     continue
-                subs.append((cx, cz, sy, mask_sub(v, cx, cz, sy)))
-            elif len(uk) == 9 and uk[8] == 0x31:
-                cx = struct.unpack('<i', uk[0:4])[0]
-                cz = struct.unpack('<i', uk[4:8])[0]
-                if cx * 16 + 15 < X0 or cx * 16 > X1 or cz * 16 + 15 < Z0 or cz * 16 > Z1:
-                    continue
-                for raw, d in parse_list(v):
-                    x, y, z = d.get('x'), d.get('y'), d.get('z')
-                    if not all(isinstance(t, int) for t in (x, y, z)):
-                        continue
-                    if not (X0 <= x <= X1 and Y0 <= y <= Y1 and Z0 <= z <= Z1):
-                        continue
-                    nr = shift_xyz(raw, DX, DY, DZ)
-                    nx, ny, nz = x + DX, y + DY, z + DZ
-                    be_by_chunk.setdefault((nx >> 4, nz >> 4), []).append(nr)
-    print('源子区块 %d | 目标 chunk 含方块实体 %d' % (len(subs), len(be_by_chunk)), flush=True)
-
-    entries = []
-    seq = last_seq + 1
-    ch_map = {((cx * 16 + DX) >> 4, (cz * 16 + DZ) >> 4, sy) for cx, cz, sy, _ in subs}
-    for cx, cz, sy, v in subs:
-        ncx, ncz = (cx * 16 + DX) >> 4, (cz * 16 + DZ) >> 4
-        uk = struct.pack('<ii', ncx, ncz) + struct.pack('<i', DIM_TARGET) + b'\x2f' + bytes([sy & 0xff])
-        entries.append((uk + struct.pack('<Q', (seq << 8) | 1), v))
-        seq += 1
-    for cx, cz, tag, v in others:
-        ncx, ncz = (cx * 16 + DX) >> 4, (cz * 16 + DZ) >> 4
-        uk = struct.pack('<ii', ncx, ncz) + struct.pack('<i', DIM_TARGET) + bytes([tag])
-        entries.append((uk + struct.pack('<Q', (seq << 8) | 1), v))
-        seq += 1
+                nx, nz = x + DX, z + DZ
+                be_by_chunk.setdefault((nx >> 4, nz >> 4), []).append(shift_xyz(raw, DX, DY, DZ))
+        else:
+            ops.append((tkey(cx, cz, bytes([tag])), v)); noth += 1   # 高度图/版本等整块搬
     for (ncx, ncz), raws in be_by_chunk.items():
-        uk = struct.pack('<ii', ncx, ncz) + struct.pack('<i', DIM_TARGET) + b'\x31'
-        entries.append((uk + struct.pack('<Q', (seq << 8) | 1), b''.join(raws)))
-        seq += 1
-    entries.sort(key=lambda kv: (kv[0][:-8], -int.from_bytes(kv[0][-8:-1], 'little')))
-    print('待写入记录 %d（子区块 %d + 其他键 %d + 方块实体块 %d）' %
-          (len(entries), len(subs), len(others), len(be_by_chunk)), flush=True)
+        ops.append((struct.pack('<iii', ncx, ncz, dim_target) + bytes([WV.TAG_BLOCK_ENTITY]),
+                    b''.join(raws)))
+    print('子区块 %d | 其他区块键 %d | 方块实体 chunk %d' % (nsub, noth, len(be_by_chunk)), flush=True)
+    return ops
 
-    # 分文件写
-    new_files = []
-    batch, size = [], 0
-    for kv in entries:
-        batch.append(kv)
-        size += len(kv[0]) + len(kv[1]) + 16
-        if size >= MAX_FILE_BYTES:
-            new_files.append(batch); batch, size = [], 0
-    if batch:
-        new_files.append(batch)
 
-    out = []
-    for bi, batch in enumerate(new_files):
-        num = next_file + 1 + bi
-        body = SW.build_sst(batch)
-        p = os.path.join(db, '%06d.ldb' % num)
-        if apply_mode:
-            open(p, 'wb').write(body)
-        out.append((num, batch[0][0], batch[-1][0], len(body)))
-        print('  %06d.ldb  %d 条  %.1f MB' % (num, len(batch), len(body) / 1048576), flush=True)
-
-    if not apply_mode:
-        print('未加 --apply，只演练')
-        return
-
-    payload = bytearray()
-    payload += put_varint(3) + put_varint(next_file + 1 + len(new_files))
-    payload += put_varint(4) + put_varint(seq)
-    for num, sm, lg, sz in out:
-        payload += put_varint(7) + put_varint(0) + put_varint(num) + put_varint(sz)
-        payload += put_bytes(sm) + put_bytes(lg)
-    with open(mf, 'r+b') as f:
-        f.seek(0, 2)
-        write_record(f, bytes(payload))
-    print('MANIFEST 追加完成：%d 个新文件, last_seq=%d' % (len(new_files), seq))
+def main(argv=None):
+    args = sys.argv[1:] if argv is None else argv
+    if not args or '--box' not in args or '--offset' not in args:
+        raise SystemExit(__doc__)
+    db = args[0]
+    box = tuple(int(t) for t in args[args.index('--box') + 1].split(','))
+    off = tuple(int(t) for t in args[args.index('--offset') + 1].split(','))
+    dim_target = int(args[args.index('--dim') + 1]) if '--dim' in args else 5
+    if len(box) != 6 or len(off) != 3:
+        raise SystemExit('--box 要 6 个数，--offset 要 3 个数')
+    if any(o % 16 for o in off):
+        raise SystemExit('偏移必须是 16 的倍数')
+    if off[1] != 0:
+        raise SystemExit('暂不支持垂直偏移：子区块值内部记录了自己的 sy，换层需要重写数据')
+    ops = plan(db, box, off, dim_target)
+    if '--apply' not in args:
+        print('未加 --apply，只演练：将写入 %d 个键' % len(ops))
+        return 0
+    WW.append_batch(db, ops)
+    return 0
 
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())

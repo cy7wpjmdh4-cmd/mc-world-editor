@@ -2,7 +2,7 @@
 const $ = s => document.querySelector(s);
 const CW = 900, CH = 560;
 
-let WORLD = localStorage.getItem('mcpanel_world') || 'feiyu';
+let WORLD = localStorage.getItem('mcpanel_world') || '';   // 空 = 等 /api/worlds 返回后取第一个
 let TILES = [];       // [{img, win:[x0,z0,x1,z1]}]
 let VIEW = null;      // {cx, cz, z}
 let MARKS = null;
@@ -18,6 +18,11 @@ async function loadWorlds(){
   const d = await (await fetch('/api/worlds')).json();
   const sel = $('#worldSel');
   sel.innerHTML = '';
+  // 记住的世界不在列表里（换了电脑 / 世界被删）时，退回第一个，而不是带着不存在的 id 去请求
+  if(!d.worlds.some(w => w.id === WORLD)){
+    WORLD = d.worlds.length ? d.worlds[0].id : '';
+    localStorage.setItem('mcpanel_world', WORLD);
+  }
   d.worlds.forEach(w=>{
     const o = document.createElement('option');
     o.value = w.id; o.textContent = w.label;
@@ -516,7 +521,7 @@ function load3D(){
   const x = (document.getElementById('m3x').value || '-11').trim();
   const z = (document.getElementById('m3z').value || '1').trim();
   const y = (document.getElementById('m3y').value || '-64').trim();
-  f.src = 'map3d.html?x=' + encodeURIComponent(x) + '&z=' + encodeURIComponent(z)
+  f.src = 'map3d.html?world=' + encodeURIComponent(WORLD) + '&x=' + encodeURIComponent(x) + '&z=' + encodeURIComponent(z)
         + '&y=' + encodeURIComponent(y) + '&dist=120&pitch=0.6';
   const inf = document.getElementById('m3info');
   if(inf) inf.textContent = '中心 ' + x + ' ' + y + ' ' + z;

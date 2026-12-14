@@ -17,6 +17,7 @@ import chunk_parse as cp
 import sst_write as sw
 import sst_rewrite2 as R
 import map3d as M3
+import worldview as WV
 
 PORT = 8787
 _APPDATA = os.environ.get('APPDATA') or os.path.expanduser('~')
@@ -46,13 +47,43 @@ if os.environ.get('MC_WORLDS_JSON'):
         pass
 elif not WORLDS:
     WORLDS = _discover_worlds()
+if not WORLDS:
+    # 旧版直接 WORLDS[0] → IndexError，面板起不来也看不出原因
+    sys.exit('没有找到任何世界：%s 下没有带 db 目录的世界。\n'
+             '请设置 MC_WORLDS_REAL / MC_WORLDS_JSON，或创建 panel/worlds.local.json' % _REAL)
+DEFAULT_ID = WORLDS[0]['id']
 DEFAULT_WORLD = WORLDS[0]['path']
+
+# 备份根目录：旧版写死 A:/mc_backups，别人的电脑上没有 A 盘
+BACKUP_ROOT = os.environ.get('MC_BACKUP_DIR') or os.path.join(os.path.expanduser('~'), 'mc_backups')
+
 
 def world_of(wid):
     for w in WORLDS:
         if w['id'] == wid:
             return w['path']
     return DEFAULT_WORLD
+
+
+def wid_of(path):
+    for w in WORLDS:
+        if w['path'] == path:
+            return w['id']
+    return os.path.basename(path.rstrip('/\\'))
+
+
+def backup_db(db, tag):
+    """整库备份到 BACKUP_ROOT/<时间>_<tag>，返回备份目录"""
+    bak = os.path.join(BACKUP_ROOT, time.strftime('%Y%m%d_%H%M%S') + '_' + tag)
+    os.makedirs(BACKUP_ROOT, exist_ok=True)
+    if os.name == 'nt':
+        r = subprocess.run(['robocopy', db, bak, '/MIR', '/NFL', '/NDL',
+                            '/NJH', '/NJS', '/R:2', '/W:2'], capture_output=True)
+        if r.returncode >= 8:                       # robocopy: 0-7 成功，>=8 失败
+            raise RuntimeError('备份失败（robocopy %d）' % r.returncode)
+    else:
+        shutil.copytree(db, bak)
+    return bak
 TMP = os.path.join(os.environ.get('LOCALAPPDATA') or os.path.join(os.path.expanduser('~'), 'AppData', 'Local'), 'Temp', 'mcpanel')
 
 KEY = b'88329851'
@@ -85,24 +116,6 @@ def decrypt_dir(src, dst, log):
             shutil.copy2(sp, os.path.join(dst, f))
             np += 1
     log('解密 %d 个 / 明文复制 %d 个' % (ne, np))
-
-def encrypt_dir(src, dst, log):
-    if os.path.exists(dst):
-        shutil.rmtree(dst)
-    os.makedirs(dst)
-    ne = np = 0
-    for f in os.listdir(src):
-        sp = os.path.join(src, f)
-        if not os.path.isfile(sp):
-            continue
-        d = open(sp, 'rb').read()
-        if is_enc(f):
-            open(os.path.join(dst, f), 'wb').write(MAGICS[0] + xor_body(d))
-            ne += 1
-        else:
-            shutil.copy2(sp, os.path.join(dst, f))
-            np += 1
-    log('加密 %d 个 / 明文复制 %d 个' % (ne, np))
 
 # ---------------- 进程 / 文件占用识别 ----------------
 
@@ -259,127 +272,21 @@ def layer_grid(v):
     names = [e[0] for e in L['ents']]
     return [names[i] for i in L['idx']]
 
-def sub_map(dbdir, yidx=-4):
-    """chunk -> (seq, value)，只取该 y 的 subchunk，同 chunk 取最新 seq"""
-    best = {}
-    for fn in sorted(os.listdir(dbdir)):
-        if not fn.endswith('.ldb'):
-            continue
-        for k, v in cp.sst_kv(os.path.join(dbdir, fn)):
-            uk = k[:-8] if len(k) >= 8 else k
-            if len(uk) != 10 or uk[8] != 0x2f:
-                continue
-            if int.from_bytes(uk[9:10], 'little', signed=True) != yidx:
-                continue
-            c = (int.from_bytes(uk[0:4], 'little', signed=True),
-                 int.from_bytes(uk[4:8], 'little', signed=True))
-            seq = int.from_bytes(k[-8:-1], 'little')
-            if c not in best or seq > best[c][0]:
-                best[c] = (seq, v)
-    return best
-
-def scan_marks(dbdir, y_wall, y_edge, log):
-    """扫出白混凝土墙(y_wall) 和它下面的 deny(y_edge)，返回 {(name,y): set((x,z))}"""
-    found = defaultdict(set)
-    for fn in sorted(os.listdir(dbdir)):
-        if not fn.endswith('.ldb'):
-            continue
-        for k, v in cp.sst_kv(os.path.join(dbdir, fn)):
-            uk = k[:-8] if len(k) >= 8 else k
-            if len(uk) != 10 or uk[8] != 0x2f:
-                continue
-            sy = int.from_bytes(uk[9:10], 'little', signed=True)
-            if sy * 16 > y_wall or sy * 16 + 15 < y_edge:
-                continue
-            c = (int.from_bytes(uk[0:4], 'little', signed=True),
-                 int.from_bytes(uk[4:8], 'little', signed=True))
-            try:
-                g = layer_grid(v)
-            except Exception:
-                continue
-            for y in (y_wall, y_edge):
-                yo = y - sy * 16
-                if yo < 0 or yo > 15:
-                    continue
-                for x in range(16):
-                    for z in range(16):
-                        nm = g[(x << 8) | (z << 4) | yo]
-                        if nm in ('minecraft:white_concrete', 'minecraft:deny'):
-                            found[(nm, y)].add((c[0] * 16 + x, c[1] * 16 + z))
-    for (nm, y), s in sorted(found.items()):
-        log('扫到 %-24s y=%d  %6d 格' % (nm, y, len(s)))
-    return found
-
-# ---------------- 校验 ----------------
-def check_sst(path):
-    """crc / 块内有序 / index 分隔键 / 相邻块不交叉（用 LevelDB InternalKey 比较规则）"""
-    def pkey(k):
-        return k[:-8], int.from_bytes(k[-8:], 'little')
-
-    def cmp_ik(a, b):
-        ua, sa = pkey(a); ub, sb = pkey(b)
-        if ua != ub:
-            return -1 if ua < ub else 1
-        return 0 if sa == sb else (-1 if sa > sb else 1)
-
-    data = open(path, 'rb').read()
-    if len(data) < 48 or data[-8:] != bytes.fromhex('57fb808b247547db'):
-        return ['footer magic 错']
-    p = 0
-    mo, p = cp.varint(data[-48:], p); ms, p = cp.varint(data[-48:], p)
-    io_, p = cp.varint(data[-48:], p); isz, p = cp.varint(data[-48:], p)
-    prob = []
-    try:
-        idx = list(cp.iter_block(R.decompress(data[io_:io_ + isz], data[io_ + isz])))
-    except Exception as e:
-        return ['index 解析失败 %s' % e]
-    prev = None
-    for n, (ikey, handle) in enumerate(idx):
-        q = 0
-        off, q = cp.varint(handle, q); sz, q = cp.varint(handle, q)
-        if off + sz + 5 > len(data):
-            prob.append('index[%d] 越界' % n); continue
-        t = data[off + sz]
-        if sw.mask_crc(sw.crc32c(data[off:off + sz] + bytes([t]))) != \
-           struct.unpack('<I', data[off + sz + 1:off + sz + 5])[0]:
-            prob.append('index[%d] crc 不符' % n)
-        try:
-            ents = list(cp.iter_block(R.decompress(data[off:off + sz], t)))
-        except Exception:
-            prob.append('index[%d] 块解析失败' % n); continue
-        if not ents:
-            prob.append('index[%d] 空块' % n); continue
-        keys = [k for k, _ in ents]
-        for i in range(1, len(keys)):
-            if cmp_ik(keys[i - 1], keys[i]) >= 0:
-                prob.append('index[%d] 块内逆序' % n); break
-        if cmp_ik(ikey, keys[-1]) < 0:
-            prob.append('index[%d] 分隔键小于块内最后 key' % n)
-        if prev is not None and cmp_ik(keys[0], prev) <= 0:
-            prob.append('index[%d] 与前一范围交叉' % n)
-        prev = keys[-1]
-    return prob
-
 def audit_deny(dbdir):
-    """按 y 层统计 deny 总格数"""
+    """按 y 层统计 deny 总格数（经 WorldView：只数每个子区块的最新版本，含 WAL）"""
     per = Counter()
-    for fn in sorted(os.listdir(dbdir)):
-        if not fn.endswith('.ldb'):
-            continue
-        for k, v in cp.sst_kv(os.path.join(dbdir, fn)):
-            uk = k[:-8] if len(k) >= 8 else k
-            if len(uk) != 10 or uk[8] != 0x2f:
-                continue
+    view = WV.WorldView(dbdir, key_filter=WV.is_subchunk_key)
+    for (cx, cz), sy_map in view.subchunks(dim=0).items():
+        for sy, v in sy_map.items():
             try:
                 g = layer_grid(v)
             except Exception:
                 continue
             if 'minecraft:deny' not in g:
                 continue
-            base = int.from_bytes(uk[9:10], 'little', signed=True) * 16
             for i, nm in enumerate(g):
                 if nm == 'minecraft:deny':
-                    per[base + (i & 15)] += 1
+                    per[sy * 16 + (i & 15)] += 1
     return per
 
 # ---------------- 明文库缓存（迁移功能用） ----------------
@@ -461,20 +368,15 @@ def run_deny(world, y_wall, y_edge, y_fill, dry):
     if dry:
         jlog('试运行，跳过备份')
     else:
-        bak = os.path.join('A:/mc_backups', time.strftime('%Y%m%d_%H%M') + '_deny')
-        r = subprocess.run(['robocopy', db, bak, '/MIR', '/NFL', '/NDL',
-                            '/NJH', '/NJS', '/R:2', '/W:2'], capture_output=True)
-        if r.returncode not in (0, 1, 2, 3):
-            raise RuntimeError('备份失败（robocopy %d）' % r.returncode)
+        bak = backup_db(db, 'deny')
         jlog('已备份 -> %s' % bak)
 
-    jstep('3/5 解密读库', 30)
-    plain = plain_db(world)
-    jlog('明文库 %s' % plain)
+    jstep('3/5 读库（直接读现库，合并 WAL）', 30)
 
     jstep('4/5 扫白圈 / 只补缺口 / 写 WAL', 45)
+    # 旧版传明文副本：副本有 45 秒冷却，可能是旧的；且只读 .ldb、不看 seq
     cmd = [sys.executable, os.path.join(ROOT, 'deny_fill_wal2.py'),
-           '--plain', plain, '--db', db]
+           '--db', db, '--world', wid_of(world)]
     if dry:
         cmd.append('--dry')
     proc = subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.PIPE,
@@ -501,7 +403,7 @@ def run_deny(world, y_wall, y_edge, y_fill, dry):
 
     jstep('5/5 读回统计', 85)
     try:
-        per = audit_deny(plain)
+        per = audit_deny(db)
         res['y_fill_deny'] = per.get(y_fill, 0)
         res['y_edge_deny'] = per.get(y_edge, 0)
         jlog('审计：y=%d 共 %d 格 deny（y=%d 边界 %d 格）'
@@ -517,159 +419,13 @@ def run_deny(world, y_wall, y_edge, y_fill, dry):
     return res
 
 
-def run_deny_old(world, y_wall, y_edge, y_fill, dry):
-    db = os.path.join(world, 'db')
-    work = os.path.join(TMP, 'work')
-    out = os.path.join(TMP, 'out')
-    bak = os.path.join(TMP, 'backup')
-    res = {'ok': False, 'chunks': 0, 'cells': 0, 'notes': []}
-
-    jstep('1/8 环境检查', 4)
-    procs = mc_procs()
-    free, why = lock_free(db)
-    if procs or not free:
-        if dry:
-            jlog('注意：游戏进程/占用仍在（%s），试运行只读，不影响世界'
-                 % ('进程 %d 个' % len(procs) if procs else why))
-        else:
-            raise RuntimeError('Minecraft 还在运行：%s'
-                               % ', '.join('%s(%s)' % (p['name'], p['pid']) for p in procs)
-                               if procs else 'db 的 LOCK 被占用（游戏可能没退干净）：%s' % why)
-    else:
-        jlog('进程未运行，LOCK %s' % why)
-    if not os.path.isdir(db):
-        raise RuntimeError('找不到 db 目录：%s' % db)
-
-    jstep('2/8 解密世界库', 12)
-    decrypt_dir(db, work, jlog)
-
-    jstep('3/8 扫描白混凝土墙 / deny 边界', 22)
-    marks = scan_marks(work, y_wall, y_edge, jlog)
-    W = marks.get(('minecraft:white_concrete', y_wall), set())
-    E = marks.get(('minecraft:deny', y_edge), set())
-    if not W:
-        raise RuntimeError('没扫到 y=%d 的白混凝土，检查层数设置' % y_wall)
-    jlog('墙 %d 格，边界 deny %d 格' % (len(W), len(E)))
-
-    jstep('4/8 计算闭环内部格', 32)
-    cells = R.compute_cells(W)
-    by_chunk = defaultdict(list)
-    for x, z in cells:
-        by_chunk[(x >> 4, z >> 4)].append((x, z))
-    jlog('闭环内部 %d 格 / %d 个 chunk' % (len(cells), len(by_chunk)))
-    if not cells:
-        raise RuntimeError('闭环计算结果为空')
-
-    jstep('5/8 重写 SST（逐文件）', 42)
-    deny_entry = R.find_deny_entry(work)
-    if not deny_entry:
-        raise RuntimeError('库里找不到 deny 方块，无法作为 palette 条目')
-    total_blk = total_cell = 0
-    sizes_bad = []
-    origin = {f: os.path.getsize(os.path.join(work, f)) for f in os.listdir(work)}
-    for fn in sorted(os.listdir(work)):
-        if not fn.endswith('.ldb'):
-            continue
-        nb, nc, old, new = R.rewrite_file(os.path.join(work, fn), by_chunk, deny_entry)
-        if nc:
-            total_blk += nb; total_cell += nc
-            if old != new:
-                sizes_bad.append(fn)
-            jlog('  %s: %d 块 %d 格  %d -> %d' % (fn, nb, nc, old, new))
-    jlog('合计重写 %d 块，改 %d 格' % (total_blk, total_cell))
-    res['chunks'] = len(by_chunk); res['cells'] = len(cells)
-
-    jstep('6/8 四道校验', 60)
-    bad = []
-    for fn in sorted(os.listdir(work)):
-        if not fn.endswith('.ldb'):
-            continue
-        if os.path.getsize(os.path.join(work, fn)) != origin[fn]:
-            bad.append('%s 长度变了' % fn)
-        prob = check_sst(os.path.join(work, fn))
-        if prob:
-            bad.append('%s 结构 %d 处问题（%s）' % (fn, len(prob), prob[0]))
-    keybad = 0
-    for fn in sorted(os.listdir(work)):
-        if not fn.endswith('.ldb'):
-            continue
-        a = {k for k, _ in cp.sst_kv(os.path.join(work, fn))}
-        if len(a) == 0:
-            keybad += 1
-    jlog('结构/长度问题 %d 个，空表 %d 个' % (len(bad), keybad))
-    if bad:
-        raise RuntimeError('校验未通过：' + '；'.join(bad[:4]))
-
-    per = audit_deny(work)
-    jlog('审计：y=%d 共 %d 格 deny' % (y_fill, per.get(y_fill, 0)))
-    res['y_fill_deny'] = per.get(y_fill, 0)
-    res['y_edge_deny'] = per.get(y_edge, 0)
-
-    # 清 WAL（残留日志会被游戏回放）
-    for f in list(os.listdir(work)):
-        if f.endswith('.log'):
-            os.remove(os.path.join(work, f))
-            jlog('删除 WAL %s' % f)
-
-    if dry:
-        jstep('7/8 试运行结束（未部署）', 100)
-        res['ok'] = True
-        res['notes'].append('dry-run：已生成并校验，但没有写入世界')
-        return res
-
-    jstep('7/8 加密 + 部署前复查进程', 78)
-    encrypt_dir(work, out, jlog)
-    procs = mc_procs()
-    free, why = lock_free(db)
-    if procs or not free:
-        raise RuntimeError('部署前复查失败：%s %s'
-                           % ('进程仍在' if procs else '', why))
-    jlog('复查通过：进程未运行、LOCK %s' % why)
-
-    if os.path.exists(bak):
-        shutil.rmtree(bak)
-    shutil.copytree(db, bak)
-    jlog('已备份当前库 -> %s' % bak)
-
-    n = 0
-    for f in os.listdir(db):
-        os.remove(os.path.join(db, f)); n += 1
-    for f in os.listdir(out):
-        shutil.copy2(os.path.join(out, f), os.path.join(db, f))
-    jlog('删 %d 个旧文件，拷入 %d 个' % (n, len(os.listdir(out))))
-    if {f: os.path.getsize(os.path.join(out, f)) for f in os.listdir(out)} != \
-       {f: os.path.getsize(os.path.join(db, f)) for f in os.listdir(db)}:
-        raise RuntimeError('部署后文件集与大小不一致')
-
-    jstep('8/8 读回核对', 92)
-    chk = os.path.join(TMP, 'check')
-    decrypt_dir(db, chk, jlog)
-    got = sub_map(chk, yidx=int(y_fill // 16))
-    okc = 0
-    for c, cl in by_chunk.items():
-        if c not in got:
-            continue
-        g = layer_grid(got[c][1])
-        if all(g[((x & 15) << 8) | ((z & 15) << 4)] == 'minecraft:deny' for x, z in cl):
-            okc += 1
-    jlog('读回：目标 chunk %d，y=%d 全部 deny %d' % (len(by_chunk), y_fill, okc))
-    if okc != len(by_chunk):
-        raise RuntimeError('读回核对不通过：%d/%d' % (okc, len(by_chunk)))
-
-    res['ok'] = True
-    res['notes'].append('部署完成。第一次进世界可能先显示旧状态，退出重进一次即为最终结果。')
-    res['notes'].append('回退点：%s' % bak)
-    return res
-
-
-
 # ---------------- 白圈还原 ----------------
 import ringfix as RF
 
 
 def ring_sources():
     out = []
-    for base in (os.path.join(TMP, 'mcpanel'), os.path.join(BASE, '..', 'world_test')):
+    for base in (BACKUP_ROOT, os.path.join(TMP, 'mcpanel'), os.path.join(BASE, '..', 'world_test')):
         if not os.path.isdir(base):
             continue
         for d in sorted(os.listdir(base)):
@@ -704,51 +460,31 @@ def _ring_preview_slow(db, x, z):
 
 
 def ring_job(world, x, z, src):
-    work = os.path.join(TMP, 'ring_work')
-    out = os.path.join(TMP, 'ring_out')
-    srcp = os.path.join(TMP, 'ring_src_plain')
+    """白圈还原：直接读现库 + 备份库（加密/明文都行），差异作为一个 WAL batch 追加。
+    旧版：解密 → 改写 .ldb → 删光 .log → 加密 → 删掉整个 db 再拷回。
+    删 .log 会丢掉全世界还没压缩的改动；整库替换又违背"不新建文件"的原则。"""
     db = os.path.join(world, 'db')
-    jstep('1/7 环境检查', 5)
+    jstep('1/5 环境检查', 5)
     procs = mc_procs()
     free, why = lock_free(db)
     if procs or not free:
         raise RuntimeError('游戏还在运行或库被占用，请完全退出游戏')
     jlog('进程未运行，LOCK %s' % why)
-    jstep('2/7 解密当前库', 15)
-    decrypt_dir(db, work, jlog)
-    jstep('3/7 定位白圈', 25)
-    L = RF.locate(work, x, z)
+    jstep('2/5 定位白圈', 15)
+    L = RF.locate(db, x, z)
     if L is None:
         raise RuntimeError('坐标 (%d,%d) 不在任何白圈内部' % (x, z))
     cells = L['cells']
     jlog('白圈 bbox %s 内部 %d 格' % (L['bbox'], len(cells)))
-    jstep('4/7 解密备份库', 35)
-    decrypt_dir(src, srcp, jlog)
-    jstep('5/7 原位覆盖', 50)
-    st = RF.apply(work, srcp, cells, jlog)
-    jlog('覆盖结果 %s' % st)
-    jstep('6/7 加密 + 部署前复查', 70)
-    encrypt_dir(work, out, jlog)
-    procs = mc_procs()
-    free, why = lock_free(db)
-    if procs or not free:
-        raise RuntimeError('部署前复查失败')
-    bak = os.path.join(TMP, 'mcpanel', 'backup_ring_' + time.strftime('%Y%m%d_%H%M'))
-    if os.path.exists(bak):
-        shutil.rmtree(bak)
-    shutil.copytree(db, bak)
+    jstep('3/5 备份当前库', 30)
+    bak = backup_db(db, 'ring')
     jlog('已备份 -> %s' % bak)
-    for f in os.listdir(db):
-        os.remove(os.path.join(db, f))
-    for f in os.listdir(out):
-        shutil.copy2(os.path.join(out, f), os.path.join(db, f))
-    jlog('部署完成：%d 个文件' % len(os.listdir(db)))
-    jstep('7/7 读回核对', 90)
-    chk = os.path.join(TMP, 'ring_check')
-    decrypt_dir(db, chk, jlog)
-    L2 = RF.locate(chk, x, z)
-    st2 = RF.stats(chk, L2['cells'])
-    st3 = RF.stats(srcp, L2['cells'])
+    jstep('4/5 计算差异并追加 WAL', 50)
+    st = RF.apply(db, src, cells, jlog)      # 内部写完即读回逐键校验
+    jlog('写入结果 %s' % st)
+    jstep('5/5 读回核对', 85)
+    st2 = RF.stats(db, cells)
+    st3 = RF.stats(src, cells)
     jlog('读回：方块 %d（备份 %d）方块实体 %d（备份 %d）'
          % (st2['blocks'], st3['blocks'], st2['bes'], st3['bes']))
     ok = st2['blocks'] == st3['blocks'] and st2['bes'] == st3['bes']
@@ -802,7 +538,7 @@ class H(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path.startswith('/api/map3d/chunk'):
             q = parse_qs(urlparse(self.path).query)
-            world = world_of(q.get('world', ['moyu'])[0])
+            world = world_of(q.get('world', [DEFAULT_ID])[0])
             try:
                 cx = int(q.get('cx', ['0'])[0]); cz = int(q.get('cz', ['0'])[0])
                 self._json(m3d_chunk(world, cx, cz))
@@ -811,7 +547,7 @@ class H(BaseHTTPRequestHandler):
             return
         if self.path.startswith('/api/map3d/vol'):
             q = parse_qs(urlparse(self.path).query)
-            world = world_of(q.get('world', ['moyu'])[0])
+            world = world_of(q.get('world', [DEFAULT_ID])[0])
             try:
                 cx = int(q.get('cx', ['0'])[0]); cz = int(q.get('cz', ['0'])[0])
                 y0 = int(q.get('y0', ['0'])[0]); ny = int(q.get('ny', ['64'])[0])
@@ -832,7 +568,7 @@ class H(BaseHTTPRequestHandler):
             self._json({'sources': ring_sources()}); return
         if self.path.startswith('/api/ring/preview'):
             q = parse_qs(urlparse(self.path).query)
-            world = world_of(q.get('world', ['feiyu'])[0])
+            world = world_of(q.get('world', [DEFAULT_ID])[0])
             try:
                 x = int(q.get('x', ['0'])[0]); z = int(q.get('z', ['0'])[0])
                 self._json(ring_preview(world, x, z))
@@ -841,7 +577,7 @@ class H(BaseHTTPRequestHandler):
             return
         if self.path.startswith('/api/ring/run'):
             q = parse_qs(urlparse(self.path).query)
-            world = world_of(q.get('world', ['feiyu'])[0])
+            world = world_of(q.get('world', [DEFAULT_ID])[0])
             try:
                 x = int(q.get('x', ['0'])[0]); z = int(q.get('z', ['0'])[0])
                 src = q.get('src', [''])[0]
@@ -890,7 +626,7 @@ class H(BaseHTTPRequestHandler):
             self._json({'worlds': WORLDS}); return
         if self.path.startswith('/api/state'):
             q = parse_qs(urlparse(self.path).query)
-            world = world_of(q.get('world', ['feiyu'])[0])
+            world = world_of(q.get('world', [DEFAULT_ID])[0])
             db = os.path.join(world, 'db')
             free, why = lock_free(db)
             with LOCK:
@@ -903,7 +639,7 @@ class H(BaseHTTPRequestHandler):
             return
         if self.path.startswith('/api/mig/tile'):
             q = parse_qs(urlparse(self.path).query)
-            world = world_of(q.get('world', ['feiyu'])[0])
+            world = world_of(q.get('world', [DEFAULT_ID])[0])
             try:
                 scale = max(1, min(16, int(q.get('scale', ['2'])[0])))
                 yv = q.get('y', [''])[0].strip()
@@ -929,7 +665,7 @@ class H(BaseHTTPRequestHandler):
             return
         if self.path.startswith('/api/lag/ignore'):
             q = parse_qs(urlparse(self.path).query)
-            wid = q.get('world', ['feiyu'])[0]
+            wid = q.get('world', [DEFAULT_ID])[0]
             key = q.get('key', [''])[0]
             on = q.get('on', ['1'])[0] == '1'
             if not key:
@@ -940,7 +676,7 @@ class H(BaseHTTPRequestHandler):
         if self.path.startswith('/api/lag/scan'):
             q = parse_qs(urlparse(self.path).query)
             try:
-                wid = q.get('world', ['feiyu'])[0]
+                wid = q.get('world', [DEFAULT_ID])[0]
                 world = world_of(wid)
                 force = q.get('refresh', ['0'])[0] == '1'
                 db = plain_db(world, refresh=force)      # 点"扫描容器"时强制重新拷库
@@ -955,7 +691,7 @@ class H(BaseHTTPRequestHandler):
         if self.path.startswith('/api/struct/save'):
             q = parse_qs(urlparse(self.path).query)
             try:
-                wid = q.get('world', ['feiyu'])[0]
+                wid = q.get('world', [DEFAULT_ID])[0]
                 x0 = int(q['x0'][0]); z0 = int(q['z0'][0])
                 x1 = int(q['x1'][0]); z1 = int(q['z1'][0])
                 y0 = int(q['y0'][0]); y1 = int(q['y1'][0])
@@ -972,7 +708,7 @@ class H(BaseHTTPRequestHandler):
             return
         if self.path.startswith('/api/struct/lib'):
             q = parse_qs(urlparse(self.path).query)
-            wid = q.get('world', ['feiyu'])[0]
+            wid = q.get('world', [DEFAULT_ID])[0]
             try:
                 import structlib as LB
                 self._json({'items': LB.listing(wid)})
@@ -982,7 +718,7 @@ class H(BaseHTTPRequestHandler):
         if self.path.startswith('/api/struct3d'):
             q = parse_qs(urlparse(self.path).query)
             try:
-                wid = q.get('world', ['feiyu'])[0]
+                wid = q.get('world', [DEFAULT_ID])[0]
                 i = int(q.get('i', ['0'])[0])
                 yaw = int(q.get('yaw', ['0'])[0]) % 360
                 thumb = q.get('thumb', ['0'])[0] == '1'
@@ -1029,7 +765,7 @@ class H(BaseHTTPRequestHandler):
             return
         if self.path.startswith('/api/mig/structs'):
             q = parse_qs(urlparse(self.path).query)
-            wid = q.get('world', ['feiyu'])[0]
+            wid = q.get('world', [DEFAULT_ID])[0]
             fp = os.path.join(BASE, 'structs_%s.json' % wid)
             if not os.path.exists(fp):
                 self._json({'error': '还没有识别结果，先跑 detect.py', 'items': []}, 200); return
@@ -1040,7 +776,7 @@ class H(BaseHTTPRequestHandler):
             return
         if self.path.startswith('/api/mig/marks'):
             q = parse_qs(urlparse(self.path).query)
-            world = world_of(q.get('world', ['feiyu'])[0])
+            world = world_of(q.get('world', [DEFAULT_ID])[0])
             try:
                 db = plain_db(world, q.get('refresh', ['0'])[0] == '1')
                 import mapdata as MD
@@ -1054,7 +790,7 @@ class H(BaseHTTPRequestHandler):
         if self.path.startswith('/api/mig/png'):
             q = parse_qs(urlparse(self.path).query)
             try:
-                world = world_of(q.get('world', ['feiyu'])[0])
+                world = world_of(q.get('world', [DEFAULT_ID])[0])
                 db = plain_db(world)
                 import overview as OV
                 import mapdata as MD
@@ -1088,7 +824,7 @@ class H(BaseHTTPRequestHandler):
         if self.path.startswith('/api/mig/overview'):
             q = parse_qs(urlparse(self.path).query)
             try:
-                world = world_of(q.get('world', ['feiyu'])[0])
+                world = world_of(q.get('world', [DEFAULT_ID])[0])
                 db = plain_db(world, q.get('refresh', ['0'])[0] == '1')
                 import overview as OV
                 yv = q.get('y', ['top'])[0].strip()
@@ -1136,7 +872,7 @@ class H(BaseHTTPRequestHandler):
             q = parse_qs(urlparse(self.path).query)
             try:
                 x = int(q['x'][0]); z = int(q['z'][0])
-                db = plain_db(world_of(q.get('world', ['feiyu'])[0]))
+                db = plain_db(world_of(q.get('world', [DEFAULT_ID])[0]))
                 import mapdata as MD
                 self._json({'x': x, 'z': z, 'stack': MD.column(db, x, z, int(q.get('y_top', ['0'])[0]))})
             except Exception as e:
@@ -1171,7 +907,7 @@ class H(BaseHTTPRequestHandler):
                 if JOB['running']:
                     self._json({'error': '已有任务在跑'}, 409); return
                 JOB.update({'running': True, 'step': '启动', 'pct': 0, 'log': [], 'result': None})
-            world = world_of(body.get('world') or 'feiyu')
+            world = world_of(body.get('world') or DEFAULT_ID)
             t = threading.Thread(target=job_worker, daemon=True,
                                  args=(world, int(body.get('y_wall', -61)),
                                        int(body.get('y_edge', -62)),
@@ -1203,8 +939,21 @@ def _warm():
     except Exception as e:
         print('[warm] 失败 %s' % e, flush=True)
 
+def _selfcheck():
+    """仓库里缺文件时，启动就说清楚，而不是等点到对应按钮才 500"""
+    import importlib.util
+    for mod, feature in (('structlib', '结构保存 /api/struct/save'),):
+        if importlib.util.find_spec(mod) is None:
+            print('[自检] 缺少 %s.py → %s 不可用（这个文件没有提交到仓库）' % (mod, feature), flush=True)
+    for fn, feature in (('colors_raw.json', '全景图 / 3D 预览 / 结构缩略图（colors.py 导入即失败）'),
+                        ('terrain_texture.json', '3D 预览贴图')):
+        if not os.path.exists(os.path.join(BASE, fn)):
+            print('[自检] 缺少 panel/%s → %s 不可用（这个文件没有提交到仓库）' % (fn, feature), flush=True)
+
+
 if __name__ == '__main__':
     os.makedirs(TMP, exist_ok=True)
+    _selfcheck()
     print('面板已启动： http://127.0.0.1:%d' % PORT, flush=True)
     threading.Thread(target=_warm, daemon=True).start()
     ThreadingHTTPServer(('127.0.0.1', PORT), H).serve_forever()

@@ -17,6 +17,7 @@ sys.path.insert(0, os.path.dirname(BASE))
 import chunk_parse as cp
 import sst_write as sw
 import sst_rewrite2 as R
+import worldview as WV
 
 COLORS = {
     'g': '#7c9b58', 'm': '#8d8d78', 'd': '#86674a', 'k': '#8a8e93', 's': '#c4b98c',
@@ -78,35 +79,21 @@ def _grid(v):
     return [names[i] for i in L['idx']]
 
 def _sig(dbdir):
-    out = []
-    for f in sorted(os.listdir(dbdir)):
-        if f.endswith('.ldb'):
-            st = os.stat(os.path.join(dbdir, f))
-            out.append('%s:%d:%d' % (f, st.st_size, int(st.st_mtime)))
-    return '|'.join(out)
+    """库签名：.ldb / .log / MANIFEST 任一变化都会让缓存失效。
+    （旧版只看 .ldb：WAL 写入后签名不变，面板会一直显示改之前的旧数据）"""
+    return WV.signature(dbdir)
 
 _IDX = {}
 def subs(dbdir):
+    """{(cx,cz): {sy: 最新 subchunk 值}}（主世界）。
+    经 WorldView 读取：合并 WAL、按 seq 取最新、删除标记生效、忽略过期 .ldb。"""
     key = (dbdir, _sig(dbdir))
     if key in _IDX:
         return _IDX[key]
-    best = {}
-    for fn in sorted(os.listdir(dbdir)):
-        if not fn.endswith('.ldb'):
-            continue
-        for k, v in cp.sst_kv(os.path.join(dbdir, fn)):
-            uk = k[:-8] if len(k) >= 8 else k
-            if len(uk) != 10 or uk[8] != 0x2f:
-                continue
-            c = (struct.unpack('<i', uk[0:4])[0], struct.unpack('<i', uk[4:8])[0])
-            sy = struct.unpack('<b', uk[9:10])[0]
-            seq = int.from_bytes(k[-8:-1], 'little')
-            o = best.get((c, sy))
-            if o is None or seq > o[0]:
-                best[(c, sy)] = (seq, v)
+    view = WV.WorldView(dbdir, key_filter=WV.is_subchunk_key)
     idx = defaultdict(dict)
-    for (c, sy), (seq, v) in best.items():
-        idx[c][sy] = v
+    for c, sy_map in view.subchunks(dim=0).items():
+        idx[c] = sy_map
     _IDX.clear()
     _IDX[key] = idx
     return idx
@@ -364,109 +351,23 @@ def _parse_nbt_list(v):
 
 
 
-_WAL = {}
+def _be_key(uk):
+    p = WV.parse_chunk_key(uk)
+    if p is None or p[3] != WV.TAG_BLOCK_ENTITY:
+        return None
+    return p[2], p[0], p[1]
 
-
-def _wal_sig(dbdir):
-    sig = []
-    for f in sorted(os.listdir(dbdir)):
-        if f.endswith('.log'):
-            st = os.stat(os.path.join(dbdir, f))
-            sig.append('%s:%d:%d' % (f, st.st_size, int(st.st_mtime)))
-    return '|'.join(sig)
-
-
-def wal_pairs(dbdir):
-    """[(seq, user_key, value)]，value 为 None 表示删除"""
-    key = (dbdir, _wal_sig(dbdir))
-    if key in _WAL:
-        return _WAL[key]
-    import wal_read as WR
-    out = []
-    for fn in sorted(os.listdir(dbdir)):
-        if not fn.endswith('.log'):
-            continue
-        try:
-            data = open(os.path.join(dbdir, fn), 'rb').read()
-        except OSError:
-            continue
-        for rec in WR.iter_records(data):
-            if len(rec) < 12:
-                continue
-            seq = int.from_bytes(rec[0:8], 'little')
-            cnt = int.from_bytes(rec[8:12], 'little')
-            if cnt <= 0 or cnt > 100000:
-                continue
-            p2 = 12
-            try:
-                for i in range(cnt):
-                    tag = rec[p2]; p2 += 1
-                    klen, p2 = WR.varint(rec, p2)
-                    k = rec[p2:p2 + klen]; p2 += klen
-                    if tag == 1:
-                        vlen, p2 = WR.varint(rec, p2)
-                        v = rec[p2:p2 + vlen]; p2 += vlen
-                        out.append((seq + i, k, v))
-                    else:
-                        out.append((seq + i, k, None))
-            except Exception:
-                break
-    _WAL.clear()
-    _WAL[key] = out
-    return out
 
 def be_index(dbdir, only=None):
     """{(dim, cx, cz): [(原始NBT, (x,y,z), dict)]}
-    dim0 用 9 字节 key (x z 0x31)，其他维度 13 字节 (x z dim 0x31)
-    """
-    key = (dbdir, _sig(dbdir))
+    经 WorldView：.ldb 与 WAL 统一按 seq 取最新，删除标记生效。"""
+    key = (dbdir, _sig(dbdir), tuple(only) if only else None)
     if key in _BE:
         return _BE[key]
-    import chunk_parse as cp
-    best = {}
-    for fn in sorted(os.listdir(dbdir)):
-        if not fn.endswith('.ldb'):
-            continue
-        for k, v in cp.sst_kv(os.path.join(dbdir, fn)):
-            if len(k) < 9:
-                continue
-            uk = k[:-8]
-            if len(uk) == 9 and uk[8] == 0x31:
-                dim, cx, cz = 0, struct.unpack('<i', uk[0:4])[0], struct.unpack('<i', uk[4:8])[0]
-            elif len(uk) == 13 and uk[12] == 0x31:
-                dim = struct.unpack('<i', uk[8:12])[0]
-                cx, cz = struct.unpack('<i', uk[0:4])[0], struct.unpack('<i', uk[4:8])[0]
-            else:
-                continue
-            c = (dim, cx, cz)
-            if only and not any(w in v for w in only):
-                continue
-            seq = int.from_bytes(k[-8:-1], 'little')
-            o = best.get(c)
-            if o is not None and seq <= o[0]:
-                continue
-            items = []
-            for raw, d in _parse_nbt_list(v):
-                x = d.get('x'); y = d.get('y'); z = d.get('z')
-                if isinstance(x, int) and isinstance(y, int) and isinstance(z, int):
-                    items.append((raw, (x, y, z), d))
-            best[c] = (seq, items)
-    # WAL 里更新的记录覆盖 .ldb（游戏运行时新放的东西还没压缩落盘）
-    for seq, uk, v in wal_pairs(dbdir):
-        if v is None:
-            continue
-        if len(uk) == 9 and uk[8] == 0x31:
-            dim, cx, cz = 0, struct.unpack('<i', uk[0:4])[0], struct.unpack('<i', uk[4:8])[0]
-        elif len(uk) == 13 and uk[12] == 0x31:
-            dim = struct.unpack('<i', uk[8:12])[0]
-            cx, cz = struct.unpack('<i', uk[0:4])[0], struct.unpack('<i', uk[4:8])[0]
-        else:
-            continue
+    view = WV.WorldView(dbdir, key_filter=lambda uk: _be_key(uk) is not None)
+    out = defaultdict(list)
+    for uk, v in view.items():
         if only and not any(w in v for w in only):
-            continue
-        c = (dim, cx, cz)
-        o = best.get(c)
-        if o is not None and seq <= o[0]:
             continue
         items = []
         for raw, d in _parse_nbt_list(v):
@@ -474,58 +375,30 @@ def be_index(dbdir, only=None):
             if isinstance(x, int) and isinstance(y, int) and isinstance(z, int):
                 items.append((raw, (x, y, z), d))
         if items:
-            best[c] = (seq, items)
-
-    out = defaultdict(list)
-    for c, (seq, items) in best.items():
-        out[c] = items
+            out[_be_key(uk)] = items
     _BE.clear()
     _BE[key] = out
     return out
 
 
-def block_entities(dbdir, cx, cz):
-    return be_index(dbdir).get((cx, cz), [])
+def block_entities(dbdir, cx, cz, dim=0):
+    # be_index 的键是 (dim, cx, cz)；旧版用 (cx, cz) 去查，永远返回空列表
+    return be_index(dbdir).get((dim, cx, cz), [])
 
 
 _ENT = {}
 
 
 def entity_index(dbdir, only=None):
-    """[(pos, identifier, dict, dim)]  按 actorprefix key 去重，WAL 覆盖 .ldb"""
-    key = (dbdir, _sig(dbdir))
+    """[(pos, identifier, dict, dim)]  经 WorldView，按 actorprefix 键取最新、删除生效"""
+    key = (dbdir, _sig(dbdir), tuple(only) if only else None)
     if key in _ENT:
         return _ENT[key]
-    import chunk_parse as cp
-    best = {}
-
-    def _put(uk, seq, v):
-        if v is None:
-            best.pop(uk, None)
-            return
-        if only and not any(w in v for w in only):
-            return
-        o = best.get(uk)
-        if o is not None and seq <= o[0]:
-            return
-        best[uk] = (seq, v)
-
-    for fn in sorted(os.listdir(dbdir)):
-        if not fn.endswith('.ldb'):
-            continue
-        for k, v in cp.sst_kv(os.path.join(dbdir, fn)):
-            if len(k) < 8:
-                continue
-            uk = k[:-8]
-            if uk.startswith(b'actorprefix'):
-                _put(uk, int.from_bytes(k[-8:-1], 'little'), v)
-
-    for seq, uk, v in wal_pairs(dbdir):
-        if uk.startswith(b'actorprefix'):
-            _put(uk, seq, v)
-
+    view = WV.WorldView(dbdir, key_filter=lambda uk: uk.startswith(b'actorprefix'))
     res = []
-    for uk, (seq, v) in best.items():
+    for uk, v in view.items():
+        if only and not any(w in v for w in only):
+            continue
         try:
             items = _parse_nbt_list(v)
         except Exception:
@@ -541,4 +414,3 @@ def entity_index(dbdir, only=None):
     _ENT.clear()
     _ENT[key] = res
     return res
-

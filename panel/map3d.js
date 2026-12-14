@@ -3,7 +3,8 @@ const cv = document.getElementById('cv');
 const gl = cv.getContext('webgl2', { antialias: true, preserveDrawingBuffer: true });
 const errBox = document.getElementById('err');
 const statEl = document.getElementById('stat');
-const WORLD = 'moyu';
+// 旧版写死 'moyu'。现在：URL ?world= 优先，其次面板里选过的世界，都没有则交给后端用默认世界
+const WORLD = new URLSearchParams(location.search).get('world') || localStorage.getItem('mcpanel_world') || '';
 const showErr = m => { errBox.textContent = String(m); };
 if (!gl) showErr('这个浏览器不支持 WebGL2');
 

@@ -1,5 +1,9 @@
 # -*- coding: utf-8 -*-
-"""白圈还原：按坐标定位白圈 → 与指定备份对比 → 原位覆盖（MANIFEST 不动 + 清 WAL）"""
+"""白圈还原：按坐标定位白圈 → 与指定备份对比 → 把差异作为一个 WAL batch 追加
+
+旧版做法是"原位改写 .ldb + 删除全部 .log"。删 .log 会把全世界还没压缩进 .ldb 的改动
+（包括之前 WAL 方式填的 deny、玩家最近的建造）一起丢掉。见 FIXES.md 问题 1。
+"""
 import sys, os, struct
 
 BASE = os.path.dirname(os.path.abspath(__file__))
@@ -7,11 +11,10 @@ sys.path.insert(0, BASE); sys.path.insert(0, os.path.dirname(BASE))
 import chunk_parse as cp
 import mapdata as MD
 import sst_write as SW
-import sst_rewrite2 as R2
-from sst_write import make_block, varint
+import worldview as WV
+import wal_write as WW
 
 Y0, Y1 = -64, 127
-MAGIC = 0xdb4775248b80fb57
 
 
 def locate(db, px, pz):
@@ -106,89 +109,68 @@ def _set_cells(v, vals):
     return SW.rebuild_sub(ver, sy, [L2] + layers[1:]), hit
 
 
-def _rewrite_file(path, newvals):
-    data = open(path, 'rb').read()
-    footer = data[-48:]
-    p = 0
-    mo, p = cp.varint(footer, p); ms, p = cp.varint(footer, p)
-    io_, p = cp.varint(footer, p); isz, p = cp.varint(footer, p)
-    idx_raw = R2.decompress(data[io_:io_ + isz], data[io_ + isz])
-    out = bytearray(); new_index = []; n_blk = 0
-    for ikey, handle in cp.iter_block(idx_raw):
-        q = 0
-        off, q = cp.varint(handle, q); sz, q = cp.varint(handle, q)
-        raw = R2.decompress(data[off:off + sz], data[off + sz])
-        ents = list(cp.iter_block(raw))
-        new_ents = []; hits = 0
-        for k, v in ents:
-            uk = k[:-8] if len(k) >= 8 else k
-            if uk in newvals:
-                new_ents.append((k, newvals[uk])); hits += 1
-            else:
-                new_ents.append((k, v))
-        if hits:
-            blk = make_block(new_ents); n_blk += 1
-        else:
-            blk = data[off:off + sz + 5]
-        new_index.append((ikey, len(out), len(blk) - 5))
-        out += blk
-    idx_blk = make_block([(k, varint(o) + varint(s)) for k, o, s in new_index])
-    idx_off = len(out); idx_size = len(idx_blk) - 5
-    out += idx_blk
-    meta_off = len(out)
-    out += data[mo:mo + ms + 5]
-    pad = len(data) - len(out) - 48
-    if pad < 0:
-        return None, n_blk
-    if pad > 0:
-        out += b'\x00' * pad
-    footer2 = varint(meta_off) + varint(ms) + varint(idx_off) + varint(idx_size)
-    footer2 = footer2 + b'\x00' * (40 - len(footer2)) + struct.pack('<Q', MAGIC)
-    out += footer2
-    if n_blk:
-        open(path, 'wb').write(bytes(out))
-    return True, n_blk
+def _ring_view(dbdir, chunks):
+    """只加载白圈涉及区块的子区块和方块实体键（主世界）"""
+    def keep(uk):
+        p = WV.parse_chunk_key(uk)
+        return (p is not None and p[2] == 0 and (p[0], p[1]) in chunks
+                and p[3] in (WV.TAG_SUBCHUNK, WV.TAG_BLOCK_ENTITY))
+    return WV.WorldView(dbdir, key_filter=keep)
 
 
-def apply(cur, src, cells, log=None):
-    """原位覆盖：把 cur 里 cells 范围内的方块/方块实体换成 src 的"""
-    log = log or (lambda s: None)
-    cursubs = MD.subs(cur); srcsubs = MD.subs(src)
-    curbe = MD.be_index(cur); srcbe = MD.be_index(src)
-    air_pair = None
-    for d in (srcsubs, cursubs):
-        for ch, cols in d.items():
-            for sy, v in cols.items():
-                ver, sy2, layers = SW.split_sub(v)
-                for L in layers:
-                    for nm, raw in L['ents']:
-                        if nm == 'minecraft:air':
-                            air_pair = (nm, raw); break
-                    if air_pair:
-                        break
-                if air_pair:
-                    break
-            if air_pair:
-                break
-        if air_pair:
-            break
+def _find_air(*views):
+    for view in views:
+        for uk, v in view.items():
+            p = WV.parse_chunk_key(uk)
+            if p is None or p[3] != WV.TAG_SUBCHUNK:
+                continue
+            try:
+                _, _, layers = SW.split_sub(v)
+            except Exception:
+                continue
+            for L in layers:
+                if L['bits'] == 0 and R2_single_name(L['pal_raw']) == 'minecraft:air':
+                    return ('minecraft:air', L['pal_raw'])
+                for nm, raw in L['ents']:
+                    if nm == 'minecraft:air':
+                        return (nm, raw)
+    return None
+
+
+def R2_single_name(raw):
+    ln = raw[1] | (raw[2] << 8)
+    return raw[3:3 + ln].decode('utf-8', 'replace')
+
+
+def plan(cur, src, cells):
+    """算出要写的键值 [(key, value)]：圈内方块和方块实体换成备份里的样子"""
+    chunks = set((x // 16, z // 16) for (x, z) in cells)
+    cv_view = _ring_view(cur, chunks)
+    sv_view = _ring_view(src, chunks)
+    air_pair = _find_air(sv_view, cv_view)
     if air_pair is None:
         raise RuntimeError('找不到 air 调色板条目')
-    newvals = {}
+    ops = []
     nsub = nbe = 0
-    for (cx, cz) in sorted(set((x // 16, z // 16) for (x, z) in cells)):
-        for sy in range(-4, 8):
-            uk = struct.pack('<ii', cx, cz) + b'\x2f' + bytes([sy % 256])
-            cv = (cursubs.get((cx, cz)) or {}).get(sy)
-            if cv is None:
+    for (cx, cz) in sorted(chunks):
+        for sy in range(Y0 >> 4, (Y1 >> 4) + 1):
+            uk = WV.subchunk_key(cx, cz, sy)
+            cv = cv_view.get(uk)
+            sv = sv_view.get(uk)
+            if cv is None and sv is None:
                 continue
-            sv = (srcsubs.get((cx, cz)) or {}).get(sy)
             if sv:
-                sver, ssy, slayers = SW.split_sub(sv)
+                sver, _, slayers = SW.split_sub(sv)
                 sents = slayers[0]['ents'] if slayers else []
                 sidx = slayers[0]['idx'] if slayers else None
+                spal = slayers[0].get('pal_raw') if slayers else None
             else:
-                sents = []; sidx = None
+                sents, sidx, spal = [], None, None
+            if cv is None:
+                # 现库里这个子区块不存在、备份里有：从全空气子区块开始填（旧版直接跳过，漏还原）
+                cv = SW.rebuild_sub(sver, sy, [{'bits': 0, 'pers': slayers[0]['pers'],
+                                                'idx': None, 'ents': [], 'count': 1,
+                                                'pal_raw': air_pair[1]}])
             vals = {}
             for x, z in cells:
                 if x // 16 != cx or z // 16 != cz:
@@ -198,46 +180,43 @@ def apply(cur, src, cells, log=None):
                         continue
                     if not sv:
                         vals[(x, y, z)] = air_pair
+                    elif sidx is None:
+                        vals[(x, y, z)] = (R2_single_name(spal), spal) if spal else air_pair
                     else:
                         i = ((x % 16) << 8) | ((z % 16) << 4) | (y % 16)
-                        if sidx is None:
-                            vals[(x, y, z)] = sents[0] if sents else air_pair
-                        else:
-                            k = sidx[i]
-                            vals[(x, y, z)] = sents[k] if k < len(sents) else air_pair
+                        k = sidx[i]
+                        vals[(x, y, z)] = sents[k] if k < len(sents) else air_pair
             if not vals:
                 continue
             nv, hit = _set_cells(cv, vals)
-            if hit:
-                newvals[uk] = nv; nsub += 1
-        ukb = struct.pack('<ii', cx, cz) + b'\x31'
-        crecs = curbe.get((0, cx, cz)) or []
-        srecs = srcbe.get((0, cx, cz)) or []
-        keep = [r for (r, p, d) in crecs if (p[0], p[2]) not in cells]
-        add = [r for (r, p, d) in srecs if (p[0], p[2]) in cells]
+            if hit and nv != cv_view.get(uk):
+                ops.append((uk, nv)); nsub += 1
+
+        bk = WV.block_entity_key(cx, cz)
+        crecs = MD._parse_nbt_list(cv_view.get(bk) or b'')
+        srecs = MD._parse_nbt_list(sv_view.get(bk) or b'')
+        def pos_in(d):
+            return isinstance(d.get('x'), int) and (d['x'], d.get('z')) in cells
+        keep = [r for r, d in crecs if not pos_in(d)]
+        add = [r for r, d in srecs if pos_in(d)]
         if len(keep) == len(crecs) and not add:
             continue
         seen = []
         for r in keep + add:
             if r not in seen:
                 seen.append(r)
-        newvals[ukb] = b''.join(seen); nbe += 1
+        ops.append((bk, b''.join(seen) if seen else None)); nbe += 1   # 空了就删键
+    return ops, nsub, nbe
+
+
+def apply(cur, src, cells, log=None):
+    """把 cur 里 cells 范围内的方块/方块实体换成 src 的。
+    cur = 现库 db 目录（加密也行），src = 备份库目录（明文或加密都行）。
+    只追加一个 WAL batch：不改 .ldb、不改 MANIFEST、不删任何 .log。"""
+    log = log or (lambda s: None)
+    ops, nsub, nbe = plan(cur, src, cells)
     log('待改子区块 %d, 方块实体 chunk %d' % (nsub, nbe))
-    tot = 0; bad = []
-    for fn in sorted(os.listdir(cur)):
-        if not fn.endswith('.ldb'):
-            continue
-        ok, nb = _rewrite_file(os.path.join(cur, fn), newvals)
-        if ok is None:
-            bad.append(fn)
-        elif nb:
-            tot += nb
-    if bad:
-        raise RuntimeError('文件放不下（会变大）：%s' % ', '.join(bad[:3]))
-    log('改写数据块 %d，全部保持原长度，MANIFEST 未动' % tot)
-    nlog = 0
-    for f in list(os.listdir(cur)):
-        if f.endswith('.log'):
-            os.remove(os.path.join(cur, f)); nlog += 1
-    log('删除 WAL %d 个（防回放覆盖）' % nlog)
-    return {'subs': nsub, 'bes': nbe, 'blocks_written': tot, 'wal_removed': nlog}
+    if not ops:
+        return {'subs': 0, 'bes': 0, 'seq': None}
+    seq = WW.append_batch(cur, ops, log=log)
+    return {'subs': nsub, 'bes': nbe, 'seq': seq}

@@ -21,10 +21,12 @@
 
 这个工具做过的所有写操作，都遵循三条：
 
-1. **只做等长原位改写或 WAL 增量追加**
-   不新建 `.ldb`、不改 `MANIFEST`。新建文件会让游戏在下次打开时重建空库（血泪教训）。
-2. **WAL 增量写是首选**
-   只把改动过的键作为 PUT 追加进 `.log`，`.ldb` 一字节不动。实测游戏压缩后数据仍在。
+1. **所有写操作都是 WAL 增量追加**
+   不新建 `.ldb`、不改 `MANIFEST`、**不删 `.log`**。改动打成一个 WriteBatch 追加进当前 `.log`（`wal_write.py`），
+   游戏下次打开时原子回放。`.log` 里是全世界还没压缩的改动，删掉它等于丢数据。
+2. **所有读操作都经过 `worldview.py`**
+   按 MANIFEST 选存活文件、合并 WAL、同一键取 seq 最大的版本、删除标记生效——与游戏看到的完全一致。
+   不要再自己遍历 `.ldb`。
 3. **写库前后都要验**
    写前 `robocopy /MIR` 备份；写后解密读回、逐格比对。注意：真正的损坏往往在**游戏压缩时**才显形，所以写完要开一次游戏再复查。
 
@@ -48,6 +50,10 @@ python panel/server.py
 | `MC_WORLDS_BOX` | 沙箱/备用世界根目录 |
 | `MC_WORLDS_JSON` | 直接给 `[{"id","label","path"}]` 的 JSON |
 | `MC_RESOURCE_PACK` | 贴图用的资源包 zip（读取 `textures/blocks/*.png`） |
+| `MC_BACKUP_DIR` | 写操作前整库备份的位置（默认 `~/mc_backups`） |
+
+如果游戏跑在 Sandboxie 里，先运行 `python sandbox_check.py --real <真实世界目录> --box <沙盒里的世界目录>`，
+确认游戏实际读写的是哪一份 db，再决定 `MC_WORLDS_REAL` 指向哪里。
 
 ## 3D 预览
 
@@ -70,6 +76,11 @@ panel/            面板后端 + 前端
   app.js
   map3d.html      3D 预览页
   map3d.js
+worldview.py      唯一的读库入口（MANIFEST / WAL / seq / 删除标记 / 网易加密）
+wal_write.py      唯一的写库入口（单 batch 追加 + fsync + 读回校验）
+sandbox_check.py  诊断：Sandboxie 下游戏实际用的是哪一份 db
+tests/            合成测试世界 + 回归测试（python -m unittest tests.test_fixes -v）
+FIXES.md          已修问题的原因、位置与修法
 chunk_parse.py    LevelDB SST 解析
 sst_write.py      SST 构造
 sst_rewrite2.py   等长原位改写（含长度断言）
@@ -78,7 +89,8 @@ fb_perm.py        NBT 编解码
 fb_inject.py      WAL 追加写
 decrypt_db.py     网易版加密库 → 明文库
 deny_fill_wal2.py 填 deny（WAL 版，按白圈跳过已填）
-restore_chunk_full.py  按区块整块还原
+restore_chunk_full.py  按区块整块还原（WAL）
+panel/move_dm5.py 成片搬到其他维度（WAL；--box / --offset 参数）
 ```
 
 ## 已知限制
