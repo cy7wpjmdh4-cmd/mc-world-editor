@@ -29,3 +29,6 @@ Temp/
 *.png
 *.jpg
 !panel/icons/*.png
+
+# 本地世界列表（含个人路径，不入库）
+panel/worlds.local.json
