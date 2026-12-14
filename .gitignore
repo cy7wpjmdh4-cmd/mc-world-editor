@@ -1,0 +1,31 @@
+# 世界存档（绝不上传）
+db/
+*.ldb
+*.sst
+*.ldb.tmp
+minecraftWorlds/
+*.zip
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Node
+node_modules/
+package-lock.json
+
+# 本地运行状态（含个人忽略列表等）
+panel/state/
+panel/*.log
+*.log
+
+# 打包进来的工具链
+tools/
+
+# 临时/截图
+Temp/
+*.png
+*.jpg
+!panel/icons/*.png

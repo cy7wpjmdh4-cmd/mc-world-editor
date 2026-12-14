@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>3D 地图预览</title>
+<style>
+  html,body{margin:0;height:100%;background:#0e1014;color:#cfd6e4;font:13px/1.5 system-ui,sans-serif;overflow:hidden}
+  #cv{display:block;width:100%;height:100%;cursor:grab}
+  #cv.drag{cursor:grabbing}
+  #hud{position:fixed;left:12px;top:12px;background:rgba(16,20,26,.82);border:1px solid #232b36;border-radius:8px;padding:8px 10px;font-size:12px;line-height:1.7;pointer-events:none}
+  #hud b{color:#8fd694;font-weight:600}
+  #bar{position:fixed;right:12px;top:12px;display:flex;gap:6px}
+  #bar button{background:#1b222c;color:#cfd6e4;border:1px solid #2b3543;border-radius:6px;padding:5px 9px;font-size:12px;cursor:pointer}
+  #bar button:hover{background:#222b37}
+  #err{position:fixed;left:12px;bottom:12px;color:#ff8888;font-size:12px;white-space:pre-wrap;max-width:70%}
+</style>
+</head>
+<body>
+<canvas id="cv"></canvas>
+<div id="hud">
+  <div>相机 Y <b id="hy">0</b> · 目标 <b id="tgt">-11, 0, 1</b></div>
+  <div style="opacity:.6">拖动旋转 · 滚轮缩放 · 右键/Shift 拖动平移</div>
+</div>
+<div id="bar">
+  <button id="bSurf">地表</button>
+  <button id="bY0">Y=0</button>
+  <button id="bReset">复位</button>
+  <button id="bShot">截图</button>
+</div>
+<div id="stat" style="position:fixed;right:12px;bottom:12px;font-size:11px;opacity:.7"></div>
+<div id="err"></div>
+<script src="map3d.js"></script>
+</body>
+</html>

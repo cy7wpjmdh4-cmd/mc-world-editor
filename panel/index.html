@@ -1,0 +1,321 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <script>
+    window.addEventListener('error', function(e){
+      document.title = 'ERR@' + (e.lineno||0) + ': ' + (e.message||'').slice(0,120);
+    });
+  </script>
+<meta charset="utf-8">
+<title>MC 存档改档面板</title>
+<style>
+  :root{
+    --bg:#20252a; --panel:#272d33; --panel2:#1b2025; --line:#48525b; --line2:#333b42;
+    --ink:#d9ded7; --muted:#8b959c; --accent:#7fa78f; --amber:#bfa06a;
+    --bad:#b3787a; --ok:#7fa78f; --shadow:#121619;
+  }
+  *{box-sizing:border-box}
+  body{
+    margin:0; background:var(--bg); color:var(--ink);
+    font-family:Consolas,"Courier New",monospace; font-size:13px; line-height:1.5;
+    background-image:
+      repeating-linear-gradient(0deg, rgba(255,255,255,.022) 0 1px, transparent 1px 4px),
+      repeating-linear-gradient(90deg, rgba(0,0,0,.16) 0 1px, transparent 1px 4px);
+  }
+  .wrap{max-width:1340px; margin:0 auto; padding:20px 22px 48px}
+  header{display:flex; align-items:flex-end; justify-content:space-between;
+    padding-bottom:10px; margin-bottom:18px; border-bottom:2px solid var(--line)}
+  h1{margin:0; font-size:26px; font-weight:700; letter-spacing:.06em; text-transform:uppercase}
+  h1 .px{display:inline-block; width:14px; height:14px; background:var(--accent);
+    margin-right:10px; box-shadow:2px 2px 0 var(--shadow); vertical-align:2px}
+  .sub{font-size:11px; letter-spacing:.2em; color:var(--muted); text-transform:uppercase}
+  .grid{display:grid; grid-template-columns:340px 1fr; gap:18px}
+  @media(max-width:1000px){.grid{grid-template-columns:1fr}}
+  .card{background:var(--panel); border:2px solid var(--line); padding:12px 14px;
+    margin-bottom:18px; box-shadow:4px 4px 0 var(--shadow)}
+  .card h2{margin:0 0 12px; font-size:11px; letter-spacing:.22em; text-transform:uppercase;
+    border-bottom:2px solid var(--line2); padding-bottom:8px;
+    display:flex; justify-content:space-between; align-items:center}
+  .row{display:flex; justify-content:space-between; gap:10px; padding:6px 0;
+    border-bottom:1px dashed var(--line2)}
+  .row:last-child{border-bottom:0}
+  .k{color:var(--muted); letter-spacing:.06em}
+  .v{font-weight:700; text-align:right; word-break:break-all}
+  .dot{display:inline-block; width:9px; height:9px; margin-right:7px;
+    box-shadow:0 0 0 2px rgba(0,0,0,.45); vertical-align:1px}
+  .ok{background:var(--ok)} .bad{background:var(--bad)} .idle{background:#5d666e}
+  .banner{border:2px solid var(--line); background:var(--panel2); padding:11px 13px;
+    margin-bottom:16px; display:flex; align-items:center; gap:12px; box-shadow:4px 4px 0 var(--shadow)}
+  .banner.red{background:#3a2a2b; border-color:#6d4a4b}
+  .banner.safe{background:#293429; border-color:#4d6350}
+  .banner b{font-size:14px}
+  .banner.red b{color:#d7a3a4}
+  .banner.safe b{color:#a9c7b2}
+  label.f{display:block; margin:10px 0 5px; font-size:10px; letter-spacing:.16em;
+    text-transform:uppercase; color:var(--muted)}
+  input[type=text],input[type=number],select{
+    width:100%; padding:8px 9px; background:var(--panel2); color:var(--ink);
+    border:2px solid var(--line2); font-family:inherit; font-size:13px}
+  input:focus,select:focus{outline:0; border-color:var(--accent)}
+  .mini{display:grid; grid-template-columns:repeat(3,1fr); gap:10px}
+  button{
+    font-family:inherit; font-size:12px; font-weight:700; letter-spacing:.14em;
+    text-transform:uppercase; padding:11px 16px; cursor:pointer;
+    background:#39434b; color:var(--ink); border:2px solid var(--line);
+    box-shadow:3px 3px 0 var(--shadow)}
+  button:hover:not(:disabled){background:#45515a; border-color:var(--accent); color:#e6ece2}
+  button:active:not(:disabled){transform:translate(2px,2px); box-shadow:1px 1px 0 var(--shadow)}
+  button:disabled{opacity:.4; cursor:not-allowed; box-shadow:none}
+  .ghost{background:transparent; color:var(--muted)}
+  .bar{height:16px; background:var(--panel2); border:2px solid var(--line2); margin:14px 0 8px; padding:2px}
+  .bar div{height:100%; width:0; background:repeating-linear-gradient(90deg,
+    var(--accent) 0 6px, #6b907c 6px 8px); transition:width .3s steps(8)}
+  .step{font-size:12px; letter-spacing:.06em; color:var(--amber)}
+  pre{margin:10px 0 0; background:#171b1f; color:#aeb8ae; border:2px solid var(--line2);
+    padding:12px; height:200px; overflow:auto; font-size:12px; line-height:1.6; white-space:pre-wrap}
+  .feat{display:flex; align-items:center; gap:10px; padding:9px 8px; border-bottom:2px solid var(--line2);
+    cursor:pointer; border-left:3px solid transparent;
+    width:100%; text-align:left; background:transparent; box-shadow:none;
+    font-family:inherit; font-size:13px; font-weight:400; letter-spacing:0; text-transform:none;
+    color:var(--ink); border-radius:0; border-top:0; border-right:0}
+  .feat:active{transform:none; box-shadow:none}
+  .feat:hover{background:#2b3238}
+  .feat.sel{background:#2c3a33; border-left-color:var(--accent)}
+  .feat:last-child{border-bottom:0}
+  .tag{font-size:10px; letter-spacing:.14em; padding:2px 7px; text-transform:uppercase;
+    border:2px solid var(--line)}
+  .tag.on{background:var(--accent); color:#1b2620; border-color:var(--accent)}
+  .tag.off{color:var(--muted); border-color:var(--line2)}
+  .note{margin-top:8px; font-size:12px; color:var(--muted)}
+  .res{background:var(--panel); border:2px solid var(--line); padding:13px; box-shadow:4px 4px 0 var(--shadow)}
+  .res h3{margin:0 0 10px; font-size:11px; letter-spacing:.2em; text-transform:uppercase; color:var(--accent)}
+  .big{font-size:21px; font-weight:700; color:var(--ink)}
+  ul.notes{margin:9px 0 0 18px; padding:0; color:var(--muted); font-size:12px}
+  .mapwrap{position:relative; border:2px solid var(--line2); background:#181c21}
+  canvas{display:block; width:100%; height:auto; cursor:grab; image-rendering:pixelated; touch-action:none}
+  canvas.dragging{cursor:grabbing}
+  .mapbar{display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin-bottom:10px}
+  .coord{font-size:12px; color:var(--muted); white-space:nowrap; overflow:hidden;
+    text-overflow:ellipsis; max-width:100%}
+  .mapwrap{aspect-ratio:900/560}
+  .cand{display:flex; justify-content:space-between; gap:8px; padding:6px 8px;
+    border:2px solid var(--line2); margin-bottom:6px; cursor:pointer; background:var(--panel2)}
+  .cand:hover{border-color:var(--accent)}
+  .cand.sel{border-color:var(--accent); background:#2c3a33}
+  .cand small{color:var(--muted)}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <div class="sub">Minecraft 存档改档 / LOCAL CONSOLE</div>
+      <h1><span class="px"></span>改档面板</h1>
+    </div>
+    <div class="sub" id="clock"></div>
+  </header>
+
+  <div class="grid">
+    <div>
+      <div class="card">
+        <h2><span>环境检查</span><span id="envTag" class="tag off">待检</span></h2>
+        <label class="f">存档</label>
+        <select id="worldSel"></select>
+        <div class="row"><span class="k">MC 进程</span><span class="v" id="proc"><span class="dot idle"></span>检测中</span></div>
+        <div class="row"><span class="k">db LOCK</span><span class="v" id="lock">—</span></div>
+        <div class="row"><span class="k">db 文件数</span><span class="v" id="files">—</span></div>
+        <div class="row"><span class="k">db 最近写入</span><span class="v" id="mtime">—</span></div>
+        <div class="row"><span class="k">世界目录</span></div>
+        <div class="note" id="world" style="word-break:break-all; margin-top:4px">—</div>
+      </div>
+      <div class="card">
+        <h2><span>功能</span><span class="tag off">2 / N</span></h2>
+        <button type="button" class="feat sel" data-panel="panelDeny"><span class="tag on">可用</span><span>填 deny 一条龙</span></button>
+        <button type="button" class="feat" data-panel="panelMig"><span class="tag on">开发中</span><span>成片迁移（方块 + 方块实体）</span></button>
+        <button type="button" class="feat" data-panel="panelStruct"><span class="tag on">可用</span><span>结构识别 / 3D 审批</span></button>
+        <button type="button" class="feat" data-panel="panelLag"><span class="tag on">可用</span><span>卡顿寻找 · 容器扫描</span></button>
+        <button type="button" class="feat" data-panel="panelRing"><span class="tag on">新</span><span>白圈还原（按坐标）</span></button>
+        <button type="button" class="feat" data-panel="panel3D"><span class="tag on">新</span><span>3D 地图预览</span></button>
+      </div>
+    </div>
+
+    <div>
+      <div id="banner" class="banner safe">
+        <span class="dot idle"></span>
+        <div><b id="bTitle">检测环境…</b><div class="note" id="bText" style="margin:2px 0 0"></div></div>
+      </div>
+
+
+      <div class="card" id="panelRing" style="display:none">
+        <h2>白圈还原 · 按坐标覆盖备份</h2>
+        <p class="note">输入圈内任意一点 → 定位白圈 → 用指定备份覆盖圈内方块与方块实体（原位改写，不动 MANIFEST）</p>
+        <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin:10px 0">
+          <label>X <input id="ringX" type="text" value="-11" style="width:80px"></label>
+          <label>Z <input id="ringZ" type="text" value="1" style="width:80px"></label>
+          <label>备份 <select id="ringSrc" style="max-width:320px"></select></label>
+          <button id="btnRingPrev" type="button">预览</button>
+          <button id="btnRingRun" type="button">执行覆盖</button>
+        </div>
+        <div id="ringInfo" class="note">未预览</div>
+        <div id="ringBox" style="margin-top:10px"></div>
+      </div>
+      <div class="card" id="panel3D" style="display:none">
+        <h2><span>3D 地图预览</span><span class="tag on">新</span></h2>
+        <p class="note">真实方块贴图 + 全部可见面；默认从 y=-64 起 64 层。拖动旋转 · 滚轮缩放 · Shift/右键平移。</p>
+        <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin:8px 0">
+          <label>中心 X <input id="m3x" type="text" value="-11" style="width:80px"></label>
+          <label>Z <input id="m3z" type="text" value="1" style="width:80px"></label>
+          <label>Y <input id="m3y" type="text" value="-64" style="width:70px"></label>
+          <button id="m3go" type="button">打开 / 刷新</button>
+          <span class="coord" id="m3info">未加载</span>
+        </div>
+        <iframe id="m3frame" style="width:100%; height:min(78vh, 860px); border:1px solid var(--line); border-radius:10px; background:#0f1115"></iframe>
+      </div>
+
+      <div class="card" id="panelLag" style="display:none">
+        <h2>卡顿寻找 · 容器扫描 <span class="sub">功能 4</span></h2>
+        <div class="mapbar" style="margin-bottom:8px; flex-wrap:wrap">
+          <button id="btnLagScan" type="button">扫描容器</button>
+          <label class="note" style="margin:0; display:flex; align-items:center; gap:5px">
+            <input type="checkbox" id="lagFull"> 只看装满</label>
+          <label class="note" style="margin:0; display:flex; align-items:center; gap:5px">
+            <input type="checkbox" id="lagData"> 只看 +data</label>
+          <label class="note" style="margin:0; display:flex; align-items:center; gap:5px">
+            <input type="checkbox" id="lagUnignored"> 只看未忽略</label>
+          <label class="note" style="margin:0; display:flex; align-items:center; gap:5px">
+            <input type="checkbox" id="lagNested"> 只看嵌套</label>
+          <span class="coord" id="lagInfo">未扫描</span>
+        </div>
+        <div style="max-height:640px; overflow:auto; border:2px solid var(--line2)">
+          <table style="width:100%; border-collapse:collapse; font-size:12px; table-layout:auto" id="lagTable">
+            <thead><tr style="position:sticky; top:0; background:var(--panel2); white-space:nowrap">
+              <th id="thDim" style="text-align:left; padding:5px 6px; cursor:pointer" title="点击选择维度">dm ▾</th>
+              <th style="text-align:left; padding:5px 6px">类型</th>
+              <th style="text-align:left; padding:5px 6px">坐标</th>
+              <th style="text-align:right; padding:5px 6px">n/容量</th>
+              <th style="text-align:center; padding:5px 6px">满</th>
+              <th style="text-align:center; padding:5px 6px">+data</th>
+              <th style="text-align:center; padding:5px 6px">嵌套</th>
+              <th style="text-align:left; padding:5px 6px">示例</th>
+              <th style="text-align:center; padding:5px 6px">操作</th>
+            </thead>
+            <tbody id="lagBody"></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="card" id="panelStruct" style="display:none">
+        <h2>结构识别 · 3D 审批 <span class="sub">功能 3</span></h2>
+        <div class="row" style="gap:12px; align-items:flex-start">
+          <div style="flex:0 0 320px; max-height:560px; overflow:auto" id="sList"></div>
+          <div style="flex:1; min-width:0">
+            <div class="mapbar" style="margin-bottom:6px">
+              <button id="yawL" type="button">⟲ 左转</button>
+              <button id="yawR" type="button">⟳ 右转</button>
+              <span class="coord" id="sInfo">未选择</span>
+              <span style="flex:1"></span>
+              <button id="btnGal" type="button">画廊</button>
+              <button id="btnBatch" type="button">批量预览</button>
+              <button id="btnApprove" type="button" disabled>通过并存入备份库</button>
+            </div>
+            <div id="boxUI" style="margin-bottom:6px; font-size:12px; line-height:1.9">
+              <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap">
+                <b style="width:22px; color:var(--accent)">X</b>
+                <button type="button" class="adj" data-a="x" data-d="-10">−10</button>
+                <button type="button" class="adj" data-a="x" data-d="-5">−5</button>
+                <button type="button" class="adj" data-a="x" data-d="-1">−1</button>
+                <button type="button" class="adj" data-a="x" data-d="1">+1</button>
+                <button type="button" class="adj" data-a="x" data-d="5">+5</button>
+                <button type="button" class="adj" data-a="x" data-d="10">+10</button>
+                <span class="coord" id="boxX">—</span>
+              </div>
+              <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap">
+                <b style="width:22px; color:var(--accent)">Y</b>
+                <button type="button" class="adj" data-a="y" data-d="-10">−10</button>
+                <button type="button" class="adj" data-a="y" data-d="-5">−5</button>
+                <button type="button" class="adj" data-a="y" data-d="-1">−1</button>
+                <button type="button" class="adj" data-a="y" data-d="1">+1</button>
+                <button type="button" class="adj" data-a="y" data-d="5">+5</button>
+                <button type="button" class="adj" data-a="y" data-d="10">+10</button>
+                <span class="coord" id="boxY">—</span>
+              </div>
+              <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap">
+                <b style="width:22px; color:var(--accent)">Z</b>
+                <button type="button" class="adj" data-a="z" data-d="-10">−10</button>
+                <button type="button" class="adj" data-a="z" data-d="-5">−5</button>
+                <button type="button" class="adj" data-a="z" data-d="-1">−1</button>
+                <button type="button" class="adj" data-a="z" data-d="1">+1</button>
+                <button type="button" class="adj" data-a="z" data-d="5">+5</button>
+                <button type="button" class="adj" data-a="z" data-d="10">+10</button>
+                <span class="coord" id="boxZ">—</span>
+              </div>
+            </div>
+            <div style="background:#12161a; min-height:440px; display:flex;
+                 align-items:center; justify-content:center; border:2px solid var(--line); padding:8px">
+              <img id="p3d" style="max-width:100%; max-height:520px; image-rendering:pixelated" alt="">
+            </div>
+            <div id="gal" style="display:none; flex-wrap:wrap; gap:8px; margin-top:8px"></div>
+          </div>
+        </div>
+      </div>
+      <div class="card" id="panelDeny">
+        <h2><span>填 deny 一条龙</span><span class="tag on">功能 1</span></h2>
+        <label class="f">世界目录</label>
+        <input type="text" id="worldInput" placeholder="世界文件夹">
+        <div class="mini" style="margin-top:10px">
+          <div><label class="f">墙 / 白混凝土层</label><input type="number" id="yWall" value="-61"></div>
+          <div><label class="f">边界 deny 层</label><input type="number" id="yEdge" value="-62"></div>
+          <div><label class="f">填充层</label><input type="number" id="yFill" value="-64"></div>
+        </div>
+        <div style="display:flex; gap:12px; margin-top:16px; align-items:center; flex-wrap:wrap">
+          <button id="btnRun">开始执行</button>
+          <button id="btnDry" class="ghost">试运行</button>
+          <label class="note" style="margin:0; display:flex; align-items:center; gap:7px">
+            <input type="checkbox" id="chkBackup" checked> 部署前自动备份
+          </label>
+        </div>
+        <div class="bar"><div id="pBar"></div></div>
+        <div class="step" id="step">空闲</div>
+        <pre id="log">等待执行…</pre>
+      </div>
+
+      <div class="card" id="panelMig" style="display:none">
+        <h2><span>成片迁移 · 平面移动</span><span class="tag on">功能 2</span></h2>
+        <div class="mapbar" style="min-height:38px">
+          <button id="btnScan" style="padding:8px 12px">扫描标记</button>
+          <span class="coord">滚轮缩放 · 拖动平移</span>
+          <label class="note" style="margin:0">像素/格</label>
+          <input type="number" id="zoomInp" step="0.1" min="0.1" max="16" value="1" style="width:72px">
+          <label class="note" style="margin:0">外扩(格)</label>
+          <input type="number" id="padInp" step="20" min="0" max="800" value="100" style="width:76px">
+          <label class="note" style="margin:0">采样上限 y</label>
+          <input type="number" id="yMax" value="320" style="width:76px">
+          <label class="note" style="margin:0; display:flex; align-items:center; gap:6px">
+            <input type="checkbox" id="chkStruct" checked> 识别结果</label>
+          <label class="note" style="margin:0">锁定层</label>
+          <input type="text" id="yView" value="" placeholder="留空" style="width:66px">
+          <span class="coord" id="mapInfo">未加载</span>
+        </div>
+        <div class="mapwrap"><canvas id="map"></canvas></div>
+        <div class="note" id="legend" style="margin-top:8px"></div>
+        <div style="margin-top:12px">
+          <div class="f" style="margin-bottom:6px">候选源建筑（绿色混凝土 + 脚下 deny）</div>
+          <div id="candList"><div class="note">还没扫描</div></div>
+        </div>
+        <div class="row" style="border-top:2px solid var(--line2); margin-top:10px; padding-top:10px">
+          <span class="k">已选源区</span><span class="v" id="srcBox">—</span>
+        </div>
+        <div class="row"><span class="k">目标位置</span><span class="v" id="dstBox">—</span></div>
+        <div class="row"><span class="k">位移</span><span class="v" id="delta">—</span></div>
+        <div style="display:flex; gap:10px; margin-top:12px; flex-wrap:wrap">
+          <button id="btnReset" class="ghost">复位视角</button>
+          <button id="btnPreview" disabled>预检</button>
+        </div>
+        <pre id="migLog" style="height:130px">先点「扫描标记」，在候选列表里选一个，然后在地图上拖动它。</pre>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script src="app.js"></script>
+</body>
+</html>
